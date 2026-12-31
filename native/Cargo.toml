@@ -1,0 +1,40 @@
+[package]
+name = "newterminal-native"
+version = "0.2.0"
+edition = "2024"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_Threading","Win32_Security_Cryptography","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"]}
+base64 = "0.23"
+regex = "1"
+image = {version="0.25",default-features=false,features=["png","jpeg","webp","bmp","tga","gif","tiff","dds"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+gpui = {version="0.3.0",default-features=false, features=["windows-manifest"]}
+gpui_platform = {version="0.3.0",default-features=false}
+raw-window-handle = "0.6"
+vt100 = "0.16"
+
+[profile.dev]
+debug = 0
+
+# The desktop dev build handles VT and agent output on the UI thread.
+[profile.dev.package.newterminal-native]
+opt-level = 1
+
+[profile.dev.package.vt100]
+opt-level = 3
+
+[[bin]]
+name = "newterminal-core"
+path = "../src/main.rs"
+
+[dependencies.portable-pty]
+version = "0.9"
+
+[[bin]]
+name="newterminal-worker"
+path="runner/main.rs"

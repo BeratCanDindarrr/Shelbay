@@ -22,3 +22,36 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Shelbay generated files and local state
+.local/
+.tools/
+ShelbayTemp/
+node_modules/
+gen/
+roslyn/bin/
+roslyn/obj/
+__pycache__/
+*.pyc
+*.exe
+*.zip
+*.sig
+*.log
+qa/*.png
+.env
+.env.*
+*.pfx
+*.key
+
+# Local AI instructions, conversations and automation
+.agents/
+.codex/
+.claude/
+.gemini/
+.cursor/
+.playwright-mcp/
+.mcp.json
+*.md
+!/README.md
+/codex-*.cmd
+/Gemini.cmd

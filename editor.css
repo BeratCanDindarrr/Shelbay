@@ -1,0 +1,22 @@
+﻿.editor-tabs{display:flex;gap:1px;overflow-x:auto;flex:none;scrollbar-width:thin;background:#101215}
+.editor-tabs>div{display:flex;flex:none;align-items:center;border-top:2px solid transparent;background:var(--panel)}
+.editor-tabs>div.active{border-color:var(--a);background:#14171b}
+.editor-tabs button{white-space:nowrap;font:12px "Segoe UI";padding:6px;max-width:210px;overflow:hidden;text-overflow:ellipsis}
+.code-pane{flex:1;min-height:0;position:relative;overflow:hidden;--font:14px/22px Consolas,monospace}
+#area .code-pane pre,#codeInput{position:absolute;inset:0;box-sizing:border-box;padding:10px 8px 10px 52px;margin:0;border:0;border-radius:0;background:transparent;white-space:pre;resize:none;overflow:auto;scrollbar-width:thin;tab-size:4;letter-spacing:normal;font:var(--font);font-variant-ligatures:none;min-height:0}
+#area .code-pane pre{pointer-events:none;scrollbar-color:transparent transparent}
+#area .code-pane #source{left:44px;padding-left:8px}
+#area .code-pane .gutter{width:48px;text-align:right;padding-left:0;padding-right:2px;overflow:hidden;color:#8593a3;user-select:none}
+#area .code-pane #source i{font:inherit;color:#e6c084}
+#area .code-pane #source em,#area .code-pane #source b{font:inherit}
+#codeInput{color:transparent;caret-color:#a0f7ca;width:100%;height:100%;padding-left:52px;overflow:auto;outline-offset:-1px}
+#codeInput:focus-visible{outline:1px solid #455f5c}
+#codeInput::selection{background:#6994d355;color:transparent}
+#reader .tools{gap:3px;flex-wrap:nowrap}
+#reader .tools button,#reader .tools select,#reader .tools input{font-size:12px;padding:6px}
+#reader .tools #filter{width:26%;max-width:125px}
+#reader #checks .tools{flex-wrap:wrap}
+#reader #result{overflow-wrap:anywhere;flex:1 1 100px}
+#reader #checks{min-height:37px}
+#reader #checks .tools{min-height:34px}
+@media(forced-colors:active){#codeInput{color:CanvasText;background:Canvas}#source{visibility:hidden}}

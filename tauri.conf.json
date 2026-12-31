@@ -1,0 +1,42 @@
+{
+  "productName": "newTerminal",
+  "version": "0.2.0",
+  "identifier": "com.kabasakal.newterminal",
+  "build": {
+    "frontendDist": ".local/frontend"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "newTerminal",
+        "label": "main",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 980,
+        "minHeight": 660,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "main",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}

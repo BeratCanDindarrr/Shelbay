@@ -1,0 +1,121 @@
+﻿#if UNITY_EDITOR
+using System;
+using System.Collections;
+using System.IO;
+using UnityEditor;
+using UnityEngine;
+
+// Unity 2022.3+. Read-only Play Mode preview. Keep the Game tab visible:
+// switching to Scene can suspend WaitForEndOfFrame. No input is forwarded.
+// Remove Assets/Editor/NewTerminalGameView.cs to uninstall.
+[InitializeOnLoad]
+internal static class NewTerminalGameView
+{
+    static readonly string Cache = Path.Combine(Application.dataPath, "..", "Library", "NewTerminal");
+    static readonly string Request = Path.Combine(Cache, "preview.request");
+    static readonly string Frame = Path.Combine(Cache, "preview.jpg");
+    static MonoBehaviour runner;
+    static Coroutine pending;
+    static double next, scheduled;
+
+    static NewTerminalGameView()
+    {
+        EditorApplication.update += Tick;
+        AssemblyReloadEvents.beforeAssemblyReload += Cancel;
+        EditorApplication.playModeStateChanged += state =>
+        {
+            if (state == PlayModeStateChange.ExitingPlayMode) Cancel();
+        };
+    }
+
+    static bool Requested()
+    {
+        if (!EditorApplication.isPlaying || EditorApplication.isPaused || Application.isBatchMode)
+            return false;
+        try
+        {
+            double age = (DateTime.UtcNow - File.GetLastWriteTimeUtc(Request)).TotalSeconds;
+            return age >= -0.1 && age < 1.2;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    static void Cancel()
+    {
+        if (runner && pending != null) runner.StopCoroutine(pending);
+        runner = null;
+        pending = null;
+    }
+
+    static void Tick()
+    {
+        double now = EditorApplication.timeSinceStartup;
+        if (now < next) return;
+        next = now + 0.33;
+        if (!Requested()) { Cancel(); return; }
+        // The host may call StopAllCoroutines during a scene transition.
+        if (pending != null && now - scheduled > 2) Cancel();
+        // Borrow a coroutine scheduler only. Never add a component to a scene.
+        if (!runner || !runner.isActiveAndEnabled)
+        {
+            Cancel();
+            foreach (var component in UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
+            {
+                if (!component.isActiveAndEnabled || !Application.IsPlaying(component.gameObject)) continue;
+                runner = component;
+                break;
+            }
+        }
+        if (runner && pending == null)
+        {
+            scheduled = now;
+            pending = runner.StartCoroutine(Capture());
+        }
+    }
+
+    static IEnumerator Capture()
+    {
+        yield return new WaitForEndOfFrame();
+        pending = null;
+        if (!Requested()) yield break;
+        var previous = RenderTexture.active;
+        RenderTexture full = null, small = null;
+        Texture2D pixels = null;
+        string temp = Frame + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            int w = Screen.width, h = Screen.height;
+            if (w < 1 || h < 1) yield break;
+            float scale = Mathf.Min(1f, 720f / Mathf.Max(w, h));
+            full = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+            ScreenCapture.CaptureScreenshotIntoRenderTexture(full);
+            w = Mathf.Max(1, Mathf.RoundToInt(w * scale));
+            h = Mathf.Max(1, Mathf.RoundToInt(h * scale));
+            small = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+            Graphics.Blit(full, small);
+            RenderTexture.active = small;
+            pixels = new Texture2D(w, h, TextureFormat.RGB24, false);
+            pixels.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            File.WriteAllBytes(temp, pixels.EncodeToJPG(75));
+            if (File.Exists(Frame)) File.Replace(temp, Frame, null);
+            else File.Move(temp, Frame);
+        }
+        catch (Exception e)
+        {
+            next = EditorApplication.timeSinceStartup + 5;
+            Debug.LogWarning("newTerminal Game View: " + e.Message);
+        }
+        finally
+        {
+            RenderTexture.active = previous;
+            if (small) RenderTexture.ReleaseTemporary(small);
+            if (full) RenderTexture.ReleaseTemporary(full);
+            if (pixels) UnityEngine.Object.Destroy(pixels);
+            try { File.Delete(temp); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+}
+#endif

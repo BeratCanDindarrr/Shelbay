@@ -1,0 +1,17 @@
+[package]
+name = "newterminal-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_Threading"]}
+portable-pty = "0.9"
+serde_json = "1"
+tauri = {version = "2.13", features = ["custom-protocol"]}
+
+[[bin]]
+name = "newTerminal"
+path = "src/desktop.rs"
+
+[build-dependencies]
+tauri-build = "2"

@@ -1,0 +1,537 @@
+#if UNITY_EDITOR
+using System;
+using System.Collections;
+using System.IO;
+using System.Collections.Generic;
+using System.Text;
+using UnityEditor.Compilation;
+using UnityEditor;
+using UnityEngine;
+#if UNITY_EDITOR_WIN
+using System.Runtime.InteropServices;
+#endif
+
+// Unity 2022.3+. Play Mode controls, console and read-only preview. Keep the Game tab visible:
+// switching to Scene can suspend WaitForEndOfFrame. No input is forwarded.
+// Remove Assets/Editor/NewTerminalGameView.cs to uninstall.
+[InitializeOnLoad]
+internal static class NewTerminalGameView
+{
+    static readonly string Cache = Path.Combine(Application.dataPath, "..", "Library", "NewTerminal");
+    static readonly string Request = Path.Combine(Cache, "preview.request");
+    static readonly string Frame = Path.Combine(Cache, "preview.jpg");
+    static MonoBehaviour runner;
+    static Coroutine pending;
+    static double next, scheduled;
+
+    [Serializable] sealed class Entry
+    {
+        public string kind, message, stack, file;
+        public int line;
+    }
+    [Serializable] sealed class State
+    {
+        public bool playing, paused, compiling;
+        public string panelError = "";
+        public string token = Guid.NewGuid().ToString("N").Substring(0, 16);
+        public List<Entry> entries = new List<Entry>();
+    }
+    [Serializable] sealed class Command
+    {
+        public string token = "", action = "";
+    }
+
+    static readonly string Library = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Library"));
+    static readonly string Root = Path.GetDirectoryName(Library).Replace('\\','/') + "/";
+    static readonly string Heartbeat = Path.Combine(Cache, "bridge.request");
+    static readonly string Output = Path.Combine(Cache, "bridge.json");
+    static readonly string CommandPath = Path.Combine(Cache, "command.json");
+    static readonly State Bridge = new State();
+    static double nextPoll, publish;
+    static bool dirty = true;
+    const string HistoryKey = "NewTerminal.Bridge.Logs.v1";
+
+    static bool Safe(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
+    static bool Fresh(string path, double seconds)
+    {
+        if (!File.Exists(path) || !Safe(path)) return false;
+        double age = (DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalSeconds;
+        return age >= -0.1 && age < seconds;
+    }
+    static bool SafeCache() => Directory.Exists(Cache) && Safe(Library) && Safe(Cache);
+
+    static string Clip(string value, int limit)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        if (value.Length <= limit) return value;
+        if (char.IsHighSurrogate(value[limit-1])) --limit;
+        return value.Substring(0, limit);
+    }
+
+    static string Relative(string file)
+    {
+        file = (file ?? "").Replace('\\','/');
+        if (file.StartsWith(Root, StringComparison.OrdinalIgnoreCase)) file = file.Substring(Root.Length);
+        if (!(file.StartsWith("Assets/", StringComparison.Ordinal) || file.StartsWith("Packages/", StringComparison.Ordinal))
+            || file.Length > 320 || file.Contains("..") || file.Contains(":")) return "";
+        return file;
+    }
+
+    static void Add(string kind, string message, string stack, string path, int line)
+    {
+        if (Bridge.entries.Count >= 150) Bridge.entries.RemoveAt(0);
+        Bridge.entries.Add(new Entry { kind = kind, message = Clip(message, 720), stack = Clip(stack, 1024),
+            file = Relative(path), line = Math.Max(line, 0) });
+        dirty = true;
+    }
+    static void Log(string message, string stack, LogType type)
+    {
+        string kind = type == LogType.Log ? "log" : type == LogType.Warning ? "warning" : "error";
+        string path = "";
+        int line = 0;
+        foreach (string frame in Clip(stack, 4096).Split('\n'))
+        {
+            int start = frame.IndexOf("(at ", StringComparison.Ordinal);
+            int colon = frame.LastIndexOf(':'), end = frame.LastIndexOf(')');
+            if (start < 0 || colon <= start + 4 || end <= colon) continue;
+            path = Relative(frame.Substring(start + 4, colon - start - 4));
+            if (path.Length != 0 && int.TryParse(frame.Substring(colon + 1, end - colon - 1), out line)) break;
+        }
+        Add(kind, message, stack, path, line);
+    }
+
+    static void Consume()
+    {
+        if (!File.Exists(CommandPath) || !Safe(CommandPath)) return;
+        string claimed = CommandPath + "." + Guid.NewGuid().ToString("N");
+        File.Move(CommandPath, claimed);
+        Command cmd;
+        try
+        {
+            if (!Fresh(claimed, 2)) return;
+            using (var file = File.OpenRead(claimed))
+            using (var reader = new BinaryReader(file))
+            {
+                byte[] bytes = reader.ReadBytes(1025);
+                if (bytes.Length > 1024) return;
+                cmd = JsonUtility.FromJson<Command>(Encoding.UTF8.GetString(bytes));
+            }
+        }
+        finally { File.Delete(claimed); }
+        if (cmd == null || cmd.token != Bridge.token || !Fresh(Heartbeat, 2)) return;
+        if (cmd.action == "clear") { Bridge.entries.Clear(); dirty = true; return; }
+        if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
+        bool playing = EditorApplication.isPlaying, paused = EditorApplication.isPaused;
+        switch (cmd.action)
+        {
+            case "play" when !EditorApplication.isPlayingOrWillChangePlaymode: EditorApplication.isPlaying = true; break;
+            case "stop" when playing: EditorApplication.isPlaying = false; break;
+            case "pause" when playing && !paused: EditorApplication.isPaused = true; break;
+            case "resume" when playing && paused: EditorApplication.isPaused = false; break;
+            case "step" when playing && paused: EditorApplication.Step(); break;
+        }
+    }
+
+#if UNITY_EDITOR_WIN
+    [Serializable] sealed class Slot
+    {
+        public string name = "";
+        public long host = 0;
+        public int x = 0, y = 0, width = 0, height = 0;
+    }
+    [Serializable] sealed class Layout
+    {
+        public string token = "";
+        public int pid = 0;
+        public Slot[] slots = null;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct Bounds { public int left, top, right, bottom; }
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Point point);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Bounds bounds);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out Bounds bounds);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
+    delegate bool VisitWindow(IntPtr handle, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint thread, VisitWindow visit, IntPtr data);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int length);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int mode);
+
+    sealed class Panel
+    {
+        public EditorWindow window;
+        public IntPtr handle;
+        public Bounds original;
+        public bool hidden;
+        public bool Valid => window && !window.docked && Floating(handle);
+        public void Hide(bool hide)
+        {
+            if (hidden == hide) return;
+            ShowWindow(handle, hide ? 0 : 4); // SW_HIDE / SW_SHOWNOACTIVATE
+            hidden = hide;
+        }
+        public void Release()
+        {
+            if (!Floating(handle)) return;
+            Hide(false);
+            if (Valid) SetWindowPos(handle, IntPtr.Zero, original.left, original.top,
+                original.right-original.left, original.bottom-original.top, 0x14);
+        }
+    }
+
+    static readonly string PanelPath = Path.Combine(Cache, "panels.json");
+    static readonly int EditorPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+    static readonly Dictionary<string, Panel> Panels = new Dictionary<string, Panel>();
+    static readonly Dictionary<string, string> Failed = new Dictionary<string, string>();
+    static readonly Dictionary<string, string> Types = new Dictionary<string, string> {
+        {"Game","UnityEditor.GameView"}, {"Recorder","UnityEditor.Recorder.RecorderWindow"},
+        {"Scene","UnityEditor.SceneView"}, {"Inspector","UnityEditor.InspectorWindow"},
+        {"Hierarchy","UnityEditor.SceneHierarchyWindow"}, {"Project Browser","UnityEditor.ProjectBrowser"},
+        {"Unity Console","UnityEditor.ConsoleWindow"}, {"Animation","UnityEditor.AnimationWindow"},
+        {"Animator","UnityEditor.Graphs.AnimatorControllerTool"}, {"Profiler","UnityEditor.ProfilerWindow"},
+        {"Audio Mixer","UnityEditor.AudioMixerWindow"}, {"Lighting","UnityEditor.LightingWindow"}
+    };
+    const string Drop = "Unity’den al";
+    static double nextPanels;
+    static DateTime lastLayout;
+    static Layout layout;
+    static IntPtr lastForeground;
+    static readonly Dictionary<IntPtr, Bounds> DropOrigins = new Dictionary<IntPtr, Bounds>();
+
+    static bool Floating(IntPtr h)
+    {
+        if (h == IntPtr.Zero || GetWindowThreadProcessId(h, out int pid) == 0 || pid != EditorPid) return false;
+        var name = new StringBuilder(128);
+        GetClassName(h, name, name.Capacity);
+        return name.ToString() == "UnityContainerWndClass";
+    }
+
+    static IntPtr FindWindow(EditorWindow window)
+    {
+        if (!window || window.docked) return IntPtr.Zero;
+        var rect = window.position;
+        var main = EditorGUIUtility.GetMainWindowPosition();
+        float scale = EditorGUIUtility.pixelsPerPoint;
+        IntPtr match = IntPtr.Zero;
+        // GUIView.nativeHandle is a Unity pointer on Windows, not an HWND.
+        EnumThreadWindows(GetCurrentThreadId(), (h, _) => {
+            if (!Floating(h) || !GetWindowRect(h, out Bounds b)) return true;
+            if (Math.Abs(b.left-main.x * scale) < 16 * scale && Math.Abs(b.right-main.xMax * scale) < 16 * scale
+                && Math.Abs(b.top-main.y * scale) < 48 * scale && Math.Abs(b.bottom-main.yMax * scale) < 16 * scale)
+                return true;
+            if (Math.Abs(b.left - rect.x * scale) > 24 * scale
+                || Math.Abs(b.top - rect.y * scale) > 96 * scale
+                || Math.Abs(b.right - rect.xMax * scale) > 24 * scale
+                || Math.Abs(b.bottom - rect.yMax * scale) > 32 * scale) return true;
+            if (match != IntPtr.Zero) { match = IntPtr.Zero; return false; }
+            match = h;
+            return true;
+        }, IntPtr.Zero);
+        return match;
+    }
+
+    static void ReleaseAll()
+    {
+        foreach (var panel in Panels.Values) panel.Release();
+        Panels.Clear();
+        Failed.Clear();
+        DropOrigins.Clear();
+        layout = null;
+    }
+
+    static Panel Attach(Slot slot, Point origin)
+    {
+        EditorWindow window;
+        if (slot.name == Drop)
+        {
+            // A native title-bar move can block Unity's update loop until mouse-up.
+            if (DropOrigins.Count == 0)
+            {
+                EnumThreadWindows(GetCurrentThreadId(), (h, _) => {
+                    if (Floating(h) && GetWindowRect(h, out Bounds start)) DropOrigins[h] = start;
+                    return true;
+                }, IntPtr.Zero);
+                return null;
+            }
+            window = EditorWindow.focusedWindow;
+            var active = GetActiveWindow();
+            if (!window || window.docked || active != GetForegroundWindow() || !Floating(active)
+                || !GetWindowRect(active, out Bounds b)) return null;
+            if (GetAsyncKeyState(1) < 0) return null;
+            bool moved = !DropOrigins.TryGetValue(active, out Bounds old) || old.left != b.left || old.top != b.top;
+            DropOrigins[active] = b;
+            if (!moved || !GetCursorPos(out Point p)
+                || p.x < origin.x || p.y < origin.y || p.x >= origin.x+slot.width || p.y >= origin.y+slot.height
+                || p.x < b.left || p.x >= b.right || p.y < b.top || p.y > b.top+60) return null;
+        }
+        else
+        {
+            if (!Types.TryGetValue(slot.name, out string typeName)) return null;
+            Type type = null;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                if ((type = assembly.GetType(typeName, false)) != null) break;
+            if (type == null || !typeof(EditorWindow).IsAssignableFrom(type))
+                throw new InvalidOperationException(slot.name + " bulunamadı. Unity paketlerini kontrol et.");
+            window = EditorWindow.GetWindow(type, false, null, false);
+            // Assigning position undocks the existing Unity tab without creating a second editor.
+            if (window.docked) window.position = window.position;
+        }
+        var handle = FindWindow(window);
+        if (handle == IntPtr.Zero || (slot.name == Drop && handle != GetActiveWindow()) || !GetWindowRect(handle, out Bounds original))
+            throw new InvalidOperationException("Unity penceresini ayırıp Unity’den al alanına bırak.");
+        foreach (var other in Panels.Values)
+            if (other.handle == handle) throw new InvalidOperationException("Bu pencere zaten bağlı.");
+        return new Panel {window=window, handle=handle, original=original};
+    }
+
+    static void Follow(Layout current)
+    {
+        var foreground = GetForegroundWindow();
+        bool raised = lastForeground != foreground;
+        lastForeground = foreground;
+        bool panelActive = false;
+        foreach (var panel in Panels.Values) panelActive |= foreground == panel.handle;
+        foreach (var key in new List<string>(Panels.Keys))
+        {
+            if (Array.Exists(current.slots, s => s.name == key)) continue;
+            Panels[key].Release();
+            Panels.Remove(key);
+        }
+        string error = "";
+        if (DropOrigins.Count != 0 && !Array.Exists(current.slots, s => s.name == Drop && s.host != 0)) DropOrigins.Clear();
+        foreach (string key in new List<string>(Failed.Keys))
+            if (!Array.Exists(current.slots, s => s.name == key)) Failed.Remove(key);
+        foreach (var s in current.slots)
+        {
+            try
+            {
+                if (Failed.TryGetValue(s.name, out string failure))
+                {
+                    if (s.host != 0) error = failure;
+                    continue;
+                }
+                var host = new IntPtr(s.host);
+                Point p = new Point {x=s.x,y=s.y};
+                bool visible = host != IntPtr.Zero && GetWindowThreadProcessId(host, out int pid) != 0 && pid == current.pid
+                    && !IsIconic(host) && IsWindowVisible(host) && s.width >= 180 && s.height >= 100
+                    && GetClientRect(host, out Bounds area) && s.x >= 0 && s.y >= 0
+                    && s.width <= area.right-s.x && s.height <= area.bottom-s.y && ClientToScreen(host, ref p);
+                bool added = !Panels.TryGetValue(s.name, out Panel panel);
+                if (added)
+                {
+                    if (!visible || (foreground != host && s.name != Drop && !panelActive)) continue;
+                    panel = Attach(s,p);
+                    if (panel == null) continue;
+                    Panels.Add(s.name,panel);
+                }
+                if (!panel.Valid)
+                {
+                    panel.Release();
+                    error = "Pencere ayrıldı. Shelbay sekmesini kapatıp yeniden aç.";
+                    continue;
+                }
+                bool bring = added || panel.hidden || raised;
+                panel.Hide(!visible);
+                if (!visible) continue;
+                if (GetWindowRect(panel.handle, out Bounds rect) && (rect.left != p.x || rect.top != p.y
+                    || rect.right-rect.left != s.width || rect.bottom-rect.top != s.height
+                    || (bring && foreground == host)))
+                {
+                    // Keep other apps above the pair and never take keyboard focus.
+                    uint flags = foreground == host || panelActive ? 0x10u : 0x14u;
+                    SetWindowPos(panel.handle, IntPtr.Zero, p.x,p.y,s.width,s.height,flags);
+                }
+            }
+            catch (Exception e) { Failed[s.name] = error = Clip(e.Message,180); }
+        }
+        if (Bridge.panelError != error) { Bridge.panelError = error; dirty = true; }
+    }
+
+    static void SyncPanels(double now)
+    {
+        if (now < nextPanels) return;
+        nextPanels = now + (layout == null ? .25 : .05);
+        try
+        {
+            if (!SafeCache() || !Fresh(PanelPath, 3)) { if (layout != null) ReleaseAll(); return; }
+            var stamp = File.GetLastWriteTimeUtc(PanelPath);
+            if (layout == null || stamp != lastLayout)
+            {
+                if (new FileInfo(PanelPath).Length > 8192) { ReleaseAll(); return; }
+                var data = JsonUtility.FromJson<Layout>(File.ReadAllText(PanelPath));
+                if (data == null || data.token != Bridge.token || data.slots == null || data.slots.Length > Types.Count+1)
+                { ReleaseAll(); return; }
+                layout = data;
+                lastLayout = stamp;
+            }
+            if (!EditorApplication.isCompiling && !EditorApplication.isUpdating) Follow(layout);
+        }
+        catch (Exception e) { ReleaseAll(); Bridge.panelError = Clip(e.Message,180); dirty = true; }
+    }
+#endif
+
+    static void Atomic(string path, byte[] bytes)
+    {
+        if (!SafeCache() || (File.Exists(path) && !Safe(path))) return;
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+                stream.Write(bytes, 0, bytes.Length);
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        }
+        finally { File.Delete(tmp); }
+    }
+
+    static void Sync(double now)
+    {
+        if (now < nextPoll || Application.isBatchMode) return;
+        nextPoll = now + .25;
+        try
+        {
+            if (!SafeCache() || !Fresh(Heartbeat, 2)) return;
+            // A locked, partial or stale command must not stall console publication.
+            try { Consume(); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            bool playing = EditorApplication.isPlaying, paused = EditorApplication.isPaused, compiling = EditorApplication.isCompiling;
+            if (!dirty && now < publish && Bridge.playing == playing && Bridge.paused == paused && Bridge.compiling == compiling) return;
+            Bridge.playing = playing;
+            Bridge.paused = paused;
+            Bridge.compiling = compiling;
+            Atomic(Output, Encoding.UTF8.GetBytes(JsonUtility.ToJson(Bridge)));
+            dirty = false;
+            publish = now + 1.25;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ArgumentException) { }
+    }
+
+
+    static NewTerminalGameView()
+    {
+        if (Application.isBatchMode) return;
+        string history = SessionState.GetString(HistoryKey, "");
+        SessionState.EraseString(HistoryKey);
+        if (history.Length > 0 && history.Length < 2000000)
+        {
+            var saved = JsonUtility.FromJson<State>(history);
+            if (saved?.entries != null && saved.entries.Count <= 150) Bridge.entries = saved.entries;
+        }
+        Application.logMessageReceived += Log;
+        CompilationPipeline.assemblyCompilationFinished += (_, messages) =>
+        {
+            foreach (var item in messages)
+                Add(item.type == CompilerMessageType.Error ? "error" : "warning", item.message, "", item.file, item.line);
+        };
+        AssemblyReloadEvents.beforeAssemblyReload += () => SessionState.SetString(HistoryKey, JsonUtility.ToJson(Bridge));
+        EditorApplication.update += Tick;
+#if UNITY_EDITOR_WIN
+        AssemblyReloadEvents.beforeAssemblyReload += ReleaseAll;
+        EditorApplication.quitting += ReleaseAll;
+#endif
+        AssemblyReloadEvents.beforeAssemblyReload += Cancel;
+        EditorApplication.playModeStateChanged += state =>
+        {
+            if (state == PlayModeStateChange.ExitingPlayMode) Cancel();
+        };
+    }
+
+    static bool Requested()
+    {
+        if (!EditorApplication.isPlaying || EditorApplication.isPaused || Application.isBatchMode)
+            return false;
+        try
+        {
+            return SafeCache() && Fresh(Request, 1.2);
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    static void Cancel()
+    {
+        if (runner && pending != null) runner.StopCoroutine(pending);
+        runner = null;
+        pending = null;
+    }
+
+    static void Tick()
+    {
+        double now = EditorApplication.timeSinceStartup;
+        Sync(now);
+#if UNITY_EDITOR_WIN
+        SyncPanels(now);
+#endif
+        if (now < next) return;
+        next = now + 0.33;
+        if (!Requested()) { Cancel(); return; }
+        // The host may call StopAllCoroutines during a scene transition.
+        if (pending != null && now - scheduled > 2) Cancel();
+        // Borrow a coroutine scheduler only. Never add a component to a scene.
+        if (!runner || !runner.isActiveAndEnabled)
+        {
+            Cancel();
+            foreach (var component in UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
+            {
+                if (!component.isActiveAndEnabled || !Application.IsPlaying(component.gameObject)) continue;
+                runner = component;
+                break;
+            }
+        }
+        if (runner && pending == null)
+        {
+            scheduled = now;
+            pending = runner.StartCoroutine(Capture());
+        }
+    }
+
+    static IEnumerator Capture()
+    {
+        yield return new WaitForEndOfFrame();
+        pending = null;
+        if (!Requested()) yield break;
+        var previous = RenderTexture.active;
+        RenderTexture full = null, small = null;
+        Texture2D pixels = null;
+        try
+        {
+            int w = Screen.width, h = Screen.height;
+            if (w < 1 || h < 1) yield break;
+            float scale = Mathf.Min(1f, 720f / Mathf.Max(w, h));
+            full = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+            ScreenCapture.CaptureScreenshotIntoRenderTexture(full);
+            w = Mathf.Max(1, Mathf.RoundToInt(w * scale));
+            h = Mathf.Max(1, Mathf.RoundToInt(h * scale));
+            small = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
+            Graphics.Blit(full, small);
+            RenderTexture.active = small;
+            pixels = new Texture2D(w, h, TextureFormat.RGB24, false);
+            pixels.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            Atomic(Frame, pixels.EncodeToJPG(75));
+        }
+        catch (Exception e)
+        {
+            next = EditorApplication.timeSinceStartup + 5;
+            Debug.LogWarning("newTerminal Game View: " + e.Message);
+        }
+        finally
+        {
+            RenderTexture.active = previous;
+            if (small) RenderTexture.ReleaseTemporary(small);
+            if (full) RenderTexture.ReleaseTemporary(full);
+            if (pixels) UnityEngine.Object.Destroy(pixels);
+        }
+    }
+}
+#endif

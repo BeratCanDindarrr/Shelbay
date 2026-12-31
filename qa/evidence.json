@@ -1,0 +1,53 @@
+{
+  "contract": "contract.txt",
+  "targetViewports": [
+    "1440x900",
+    "1050x720"
+  ],
+  "accessibility": {
+    "status": "pass",
+    "evidence": "Tab reached a focus-visible button. Text accompanies permission status, disabled providers and close actions. Static desktop UI."
+  },
+  "responsive": {
+    "status": "pass",
+    "evidence": "All five modes passed header and body overflow checks. Wide project lists use horizontal scrolling in tab mode."
+  },
+  "contentStates": {
+    "loading": {
+      "status": "pass",
+      "evidence": "File scan keeps the editor shell and shows progress until files populate."
+    },
+    "empty": {
+      "status": "pass",
+      "evidence": "Empty launch actions visible and unmatched file search returned recovery text."
+    },
+    "error": {
+      "status": "pass",
+      "evidence": "Invalid MCP syntax displayed inline error."
+    },
+    "partial": {
+      "status": "pass",
+      "evidence": "Missing Gemini command marked Yok while PowerShell worked."
+    },
+    "success": {
+      "status": "pass",
+      "evidence": "Two PTYs, code filter, choice and memory scope assertions passed."
+    },
+    "permission": {
+      "status": "pass",
+      "evidence": "Simulated [y/n] through PowerShell triggered alert."
+    }
+  },
+  "renderedEvidence": [
+    {
+      "viewport": "1050x720",
+      "artifact": "1050-2.png",
+      "observation": "BoardEvent.cs and PowerShell, Inspector visible."
+    },
+    {
+      "viewport": "1440x900",
+      "artifact": "1440-1.png",
+      "observation": "Two live sessions under Mozaik."
+    }
+  ]
+}
